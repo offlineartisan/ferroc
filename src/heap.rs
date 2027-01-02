@@ -514,28 +514,6 @@ impl<'arena: 'cx, 'cx, B: BaseAlloc> Heap<'arena, 'cx, B> {
     /// # Safety
     ///
     /// `fallback` must return an initialized heap.
-    unsafe fn pop_aligned<'a>(
-        &'a self,
-        layout: Layout,
-        zero: bool,
-        fallback: impl FnOnce() -> Option<&'a Self>,
-    ) -> Option<NonNull<()>> {
-        if layout.size() <= ObjSizeType::SMALL_MAX
-            && let direct_index = direct_index(layout.size())
-            // SAFETY: `direct_shards` only contains sizes that <= `SMALL_MAX`.
-            && let shard = unsafe { self.direct_shards.get_unchecked(direct_index) }.get()
-            && let Some(block) = shard.pop_block_aligned(layout.align())
-        {
-            return Some(Self::post_alloc(block, layout.size(), zero, shard));
-        }
-
-        // SAFETY: `fallback` returns an initialized heap.
-        unsafe { self.pop_aligned_contended(layout, zero, fallback) }
-    }
-
-    /// # Safety
-    ///
-    /// `fallback` must return an initialized heap.
     #[cold]
     unsafe fn pop_aligned_contended<'a>(
         &'a self,
@@ -578,14 +556,23 @@ impl<'arena: 'cx, 'cx, B: BaseAlloc> Heap<'arena, 'cx, B> {
         if layout.size() == 0 {
             return Some(layout.dangling_ptr().cast());
         }
-        if layout.size() <= ObjSizeType::MEDIUM_MAX && layout.size() & (layout.align() - 1) == 0 {
-            // SAFETY: `fallback` returns an initialized heap.
-            return (unsafe { self.pop(layout.size(), zero, fallback) })
+        if layout.align() <= SHARD_SIZE {
+            let size = if layout.align() <= GRANULARITY {
+                layout.size()
+            } else {
+                layout.pad_to_align().size()
+            };
+            // SAFETY: `fallback` returns an initialized heap. Every shard area
+            // is `SHARD_SIZE`-aligned; blocks in non-aligned shards are aligned
+            // to at least `GRANULARITY`, `obj_size(obj_size_index(size))`
+            // preserves divisibility by `layout.align()` when padded, and huge
+            // shards return `shard_area` directly.
+            return (unsafe { self.pop(size, zero, fallback) })
                 .inspect(|p| debug_assert!(p.is_aligned_to(layout.align())));
         }
 
         // SAFETY: `fallback` returns an initialized heap.
-        unsafe { self.pop_aligned(layout, zero, fallback) }
+        unsafe { self.pop_aligned_contended(layout, zero, fallback) }
             .inspect(|p| debug_assert!(p.is_aligned_to(layout.align())))
     }
 
@@ -1006,12 +993,18 @@ impl<F> AllocateOptions<F> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(not(miri))]
-    use crate::heap::{GRANULARITY_SHIFT, obj_size, obj_size_index};
+    use core::alloc::Layout;
+
+    use crate::{
+        config::SHARD_SIZE,
+        heap::{GRANULARITY, OBJ_SIZE_COUNT, ObjSizeType, obj_size, obj_size_index},
+    };
 
     #[test]
     #[cfg(not(miri))]
     fn test_obj_size() {
+        use crate::heap::GRANULARITY_SHIFT;
+
         let size_a = (0..8).map(|i| i << GRANULARITY_SHIFT);
         let size_b = |sft| (8..16usize).map(move |size| size << (sft + GRANULARITY_SHIFT));
 
@@ -1022,6 +1015,181 @@ mod tests {
             }
             assert_eq!(obj_size(index), size);
             last = size + 1;
+        }
+    }
+
+    #[test]
+    fn test_padded_obj_size_preserves_alignment() {
+        let mut align = 1usize;
+        while align <= SHARD_SIZE {
+            for index in 1..OBJ_SIZE_COUNT {
+                let class_size = obj_size(index);
+                for delta in [class_size.saturating_sub(1), class_size, class_size + 1] {
+                    if delta == 0 {
+                        continue;
+                    }
+                    let padded = Layout::from_size_align(delta, align)
+                        .unwrap()
+                        .pad_to_align()
+                        .size();
+                    if padded <= ObjSizeType::LARGE_MAX {
+                        let bin_size = obj_size(obj_size_index(padded)).max(GRANULARITY);
+                        assert!(bin_size >= padded);
+                        assert_eq!(
+                            bin_size % align,
+                            0,
+                            "bin size {bin_size} for padded={padded} (size={delta}) not aligned to {align}"
+                        );
+                    }
+                }
+            }
+            align <<= 1;
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "base-mmap")]
+    fn test_aligned_allocations_across_boundaries() {
+        use core::pin::pin;
+        use std::vec::Vec;
+
+        use crate::{
+            arena::Arenas,
+            base::Mmap,
+            heap::{Context, Heap},
+        };
+
+        let arenas = Arenas::new(Mmap);
+        let cx = pin!(Context::new(&arenas));
+        let heap = Heap::new(cx.as_ref());
+
+        // Zero-sized allocations at every alignment tier.
+        for align in [1, GRANULARITY, GRANULARITY * 2, SHARD_SIZE, SHARD_SIZE * 2] {
+            let layout = Layout::from_size_align(0, align).unwrap();
+            let ptr = heap.allocate(layout).unwrap();
+            assert!(ptr.is_aligned_to(align));
+            unsafe { heap.deallocate(ptr.cast(), layout) };
+        }
+
+        // Allocations within GRANULARITY, between GRANULARITY and SHARD_SIZE
+        // (inclusive), and above SHARD_SIZE.
+        #[cfg(not(miri))]
+        let aligns = [
+            1,
+            GRANULARITY / 2,
+            GRANULARITY,
+            GRANULARITY * 2,
+            64,
+            4096,
+            SHARD_SIZE,
+            SHARD_SIZE * 2,
+        ];
+        #[cfg(miri)]
+        let aligns = [1, GRANULARITY, GRANULARITY * 2, SHARD_SIZE, SHARD_SIZE * 2];
+
+        #[cfg(not(miri))]
+        let sizes = [
+            1,
+            7,
+            GRANULARITY,
+            GRANULARITY + 1,
+            48,
+            148,
+            ObjSizeType::SMALL_MAX,
+            ObjSizeType::SMALL_MAX + 32,
+            ObjSizeType::MEDIUM_MAX + 32,
+        ];
+        #[cfg(miri)]
+        let sizes = [1, GRANULARITY, 48, ObjSizeType::SMALL_MAX + 32];
+
+        for &align in &aligns {
+            for &size in &sizes {
+                let layout = Layout::from_size_align(size, align).unwrap();
+                let mut ptrs = Vec::new();
+                for rep in 0..4u8 {
+                    let ptr = heap.allocate(layout).unwrap().cast::<u8>();
+                    assert!(
+                        ptr.is_aligned_to(align),
+                        "size={size}, align={align}, ptr={ptr:p}"
+                    );
+                    unsafe {
+                        ptr.as_ptr().write(rep.wrapping_add(0x11));
+                        if size > 1 {
+                            ptr.as_ptr().add(size - 1).write(rep.wrapping_add(0x99));
+                        }
+                        let got = heap.layout_of(ptr);
+                        assert!(got.size() >= size);
+                        assert!(got.align() >= align);
+                    }
+                    ptrs.push((ptr, rep));
+                }
+
+                // For `align <= SHARD_SIZE`, allocations stay on the unaligned
+                // shard fast path with exact bin sizing (no `size + align - 1`
+                // inflation or `HAS_ALIGNED` offset shift).
+                if align <= SHARD_SIZE {
+                    let effective = if align <= GRANULARITY {
+                        size
+                    } else {
+                        layout.pad_to_align().size()
+                    };
+                    if effective <= ObjSizeType::LARGE_MAX {
+                        let expected_bin = obj_size(obj_size_index(effective)).max(GRANULARITY);
+                        for &(ptr, _) in &ptrs {
+                            let got = unsafe { heap.layout_of(ptr) };
+                            assert_eq!(
+                                got.size(),
+                                expected_bin,
+                                "size={size}, align={align} did not use direct bin {expected_bin}"
+                            );
+                        }
+                    }
+                }
+
+                for (ptr, rep) in ptrs {
+                    unsafe {
+                        assert_eq!(ptr.as_ptr().read(), rep.wrapping_add(0x11));
+                        if size > 1 {
+                            assert_eq!(ptr.as_ptr().add(size - 1).read(), rep.wrapping_add(0x99));
+                        }
+                        heap.deallocate(ptr, layout);
+                    }
+                }
+
+                // Reallocate zeroed after dirty free to verify zero-fill covers
+                // the requested layout (skip multi-64KiB zeroing under Miri to
+                // keep interpreter runtime short).
+                if cfg!(not(miri)) || align <= GRANULARITY * 2 {
+                    let zptr = heap.allocate_zeroed(layout).unwrap().cast::<u8>();
+                    assert!(zptr.is_aligned_to(align));
+                    unsafe {
+                        assert_eq!(zptr.as_ptr().read(), 0);
+                        assert_eq!(zptr.as_ptr().add(size / 2).read(), 0);
+                        assert_eq!(zptr.as_ptr().add(size - 1).read(), 0);
+                        heap.deallocate(zptr, layout);
+                    }
+                }
+            }
+        }
+
+        // Huge allocation at `align == GRANULARITY`, `SHARD_SIZE`, and
+        // `SHARD_SIZE * 2` (`SLAB_SIZE + 123` uses a single-block huge shard).
+        #[cfg(not(miri))]
+        for align in [GRANULARITY, SHARD_SIZE, SHARD_SIZE * 2] {
+            let layout = Layout::from_size_align(crate::config::SLAB_SIZE + 123, align).unwrap();
+            let ptr = heap.allocate_zeroed(layout).unwrap().cast::<u8>();
+            assert!(ptr.is_aligned_to(align));
+            unsafe {
+                assert_eq!(ptr.as_ptr().read(), 0);
+                assert_eq!(ptr.as_ptr().add(layout.size() - 1).read(), 0);
+                let got = heap.layout_of(ptr);
+                assert!(got.size() >= layout.size());
+                if align <= GRANULARITY {
+                    assert_eq!(got.size(), layout.size());
+                }
+                assert!(got.align() >= align);
+                heap.deallocate(ptr, layout);
+            }
         }
     }
 }

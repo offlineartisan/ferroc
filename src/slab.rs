@@ -511,30 +511,6 @@ impl<'a> Shard<'a> {
         Some(block)
     }
 
-    pub(crate) fn pop_block_aligned(&self, align: usize) -> Option<BlockRef<'a>> {
-        // `Cell::take` should not be used due to its unconditional write to the
-        // storage place with `None`, which causes an undefined behavior of racy
-        // read-write on `EMPTY_SHARD`. Additionally, it generates more
-        // instructions than `ptr::read`.
-        //
-        // SAFETY: reading `None` means nothing to drop, and we can safely
-        // branch out...
-        let mut block = unsafe { ptr::read(self.free.as_ptr()) }?;
-        if block.as_ptr().is_aligned_to(align) {
-            // SAFETY: ... while reading `Some` and successfully verifying the
-            // block means we have practically moved out the ownership of it, so
-            // we overwrite the slot with `block.take_next()`...
-            unsafe { ptr::write(self.free.as_ptr(), block.take_next()) };
-            self.used.set(self.used.get() + 1);
-            Some(block)
-        } else {
-            // ... and an unverified block should not be moved out, so we simply
-            // forget it.
-            mem::forget(block);
-            None
-        }
-    }
-
     /// # Returns
     ///
     /// `true` if this shard is unused after the deallocation.
